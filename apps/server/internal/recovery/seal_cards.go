@@ -9,14 +9,9 @@ import (
 	"sort"
 	"time"
 
-	"github.com/bensuskins/races/server/internal/domain"
-	"github.com/bensuskins/races/server/internal/racingapi"
 	"github.com/bensuskins/races/server/internal/rating"
-	"github.com/bensuskins/races/server/internal/store"
 	"github.com/bensuskins/races/server/internal/tracking"
 )
-
-const racecardsPath = "/v1/racecards/free"
 
 type Status string
 
@@ -45,43 +40,22 @@ type Report struct {
 	Entries        []Entry `json:"entries"`
 }
 
-type cardCandidate struct {
-	payload store.Payload
-	race    domain.Race
-}
-
-// SealCards reports legacy server tips whose original rated card can be
-// recreated exactly. When apply is true, it inserts only verified missing
-// cards and records the source payload for each insert.
-func SealCards(ctx context.Context, st *store.Store, apply bool, recoveredAt time.Time) (Report, error) {
+// SealCards only inserts missing cards that reproduce their stored tip exactly.
+func SealCards(ctx context.Context, history History, st SealCardStore, apply bool, recoveredAt time.Time) (Report, error) {
 	report := Report{ApplyRequested: apply, Entries: []Entry{}}
-	payloads, err := st.Payloads(ctx, "racingapi", racecardsPath)
+	retained, err := history.RetainedCards(ctx)
 	if err != nil {
 		return report, err
 	}
-	candidates := make(map[string][]cardCandidate)
-	for _, payload := range payloads {
-		if payload.Method != "GET" || payload.Status < 200 || payload.Status >= 300 {
-			continue
-		}
-		races, err := racingapi.ParseRacecards(payload.Body, payload.FetchedAt)
-		if err != nil {
-			continue
-		}
-		for _, race := range races {
-			candidates[race.ID] = append(candidates[race.ID], cardCandidate{payload: payload, race: race})
-		}
+	candidates := make(map[string][]RetainedCard)
+	for _, card := range retained {
+		candidates[card.Race.ID] = append(candidates[card.Race.ID], card)
 	}
-
-	tips, err := st.Tips(ctx, "", "")
+	tips, err := history.SealedServerTips(ctx)
 	if err != nil {
 		return report, err
 	}
-	for _, row := range tips {
-		tip := row.Tip
-		if row.Source != "server" || !tip.IsSealed() {
-			continue
-		}
+	for _, tip := range tips {
 		card, err := st.SealCard(ctx, tip.RaceID)
 		if err != nil {
 			return report, err
@@ -90,12 +64,12 @@ func SealCards(ctx context.Context, st *store.Store, apply bool, recoveredAt tim
 			continue
 		}
 		report.TipsChecked++
-		entry, candidate, err := verifyCandidate(ctx, st, tip, candidates[tip.RaceID])
+		entry, candidate, err := verifyCandidate(ctx, history, tip, candidates[tip.RaceID])
 		if err != nil {
 			return report, err
 		}
 		if entry.Status == Recoverable && apply {
-			inserted, err := st.SaveRecoveredSealCard(ctx, candidate.race,
+			inserted, err := st.SaveRecoveredSealCard(ctx, candidate.Race,
 				entry.PayloadID, entry.CapturedAt, recoveredAt)
 			if err != nil {
 				return report, fmt.Errorf("recover seal card for %s: %w", tip.RaceID, err)
@@ -124,39 +98,39 @@ func SealCards(ctx context.Context, st *store.Store, apply bool, recoveredAt tim
 	return report, nil
 }
 
-func verifyCandidate(ctx context.Context, st *store.Store, tip tracking.Tip, available []cardCandidate) (Entry, *cardCandidate, error) {
+func verifyCandidate(ctx context.Context, history History, tip tracking.Tip, available []RetainedCard) (Entry, *RetainedCard, error) {
 	entry := Entry{RaceID: tip.RaceID, Status: Unrecoverable, Reason: "No successful racecard payload with this race ID predates the seal."}
 	if tip.SealedAt == nil {
 		entry.Reason = "The tip has no seal time."
 		return entry, nil, nil
 	}
-	var candidate *cardCandidate
+	var candidate *RetainedCard
 	for i := range available {
 		item := &available[i]
-		if !item.payload.FetchedAt.Before(tip.SealedAt.Time) {
+		if !item.CapturedAt.Before(tip.SealedAt.Time) {
 			continue
 		}
-		if candidate == nil || item.payload.FetchedAt.After(candidate.payload.FetchedAt) ||
-			(item.payload.FetchedAt.Equal(candidate.payload.FetchedAt) && item.payload.ID > candidate.payload.ID) {
+		if candidate == nil || item.CapturedAt.After(candidate.CapturedAt) ||
+			(item.CapturedAt.Equal(candidate.CapturedAt) && item.PayloadID > candidate.PayloadID) {
 			candidate = item
 		}
 	}
 	if candidate == nil {
 		return entry, nil, nil
 	}
-	entry.PayloadID = candidate.payload.ID
-	entry.CapturedAt = candidate.payload.FetchedAt
+	entry.PayloadID = candidate.PayloadID
+	entry.CapturedAt = candidate.CapturedAt
 	entry.Status = Ambiguous
 	entry.Reason = "Retained cards differ before the seal, so the persisted card cannot be proven."
 	for _, item := range available {
-		if item.payload.FetchedAt.After(tip.SealedAt.Time) {
+		if item.CapturedAt.After(tip.SealedAt.Time) {
 			continue
 		}
-		if !reflect.DeepEqual(item.race, candidate.race) {
+		if !reflect.DeepEqual(item.Race, candidate.Race) {
 			return entry, candidate, nil
 		}
 	}
-	weights, err := st.Weights(ctx, tip.WeightsID)
+	weights, err := history.Weights(ctx, tip.WeightsID)
 	if err != nil {
 		return entry, candidate, err
 	}
@@ -164,11 +138,11 @@ func verifyCandidate(ctx context.Context, st *store.Store, tip tracking.Tip, ava
 		entry.Reason = "The weight set used by this tip is no longer stored."
 		return entry, candidate, nil
 	}
-	snapshot, err := st.LatestSnapshot(ctx, tip.RaceID, "seal")
+	snapshot, err := history.SealSnapshot(ctx, tip.RaceID)
 	if err != nil {
 		return entry, candidate, err
 	}
-	facts, err := st.ResultFactsKnownBefore(ctx, tip.SealedAt.Time)
+	facts, err := history.ResultFactsKnownBefore(ctx, tip.SealedAt.Time)
 	if err != nil {
 		return entry, candidate, err
 	}
@@ -178,8 +152,8 @@ func verifyCandidate(ctx context.Context, st *store.Store, tip tracking.Tip, ava
 			archive.Ingest(fact)
 		}
 	}
-	assessment := rating.NewRater(*weights).Rate(candidate.race, snapshot, archive, tip.SealedAt.Time)
-	recreated, ok := tracking.NewTip(assessment, candidate.race, tip.MarketReference, tip.CreatedAt.Time)
+	assessment := rating.NewRater(*weights).Rate(candidate.Race, snapshot, archive, tip.SealedAt.Time)
+	recreated, ok := tracking.NewTip(assessment, candidate.Race, tip.MarketReference, tip.CreatedAt.Time)
 	if !ok {
 		entry.Reason = "The candidate card does not produce a selection."
 		return entry, candidate, nil

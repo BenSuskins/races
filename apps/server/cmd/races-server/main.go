@@ -76,7 +76,7 @@ func runSealCardRecovery(args []string) error {
 		return err
 	}
 	defer st.Close()
-	report, err := recovery.SealCards(ctx, st, *apply, time.Now())
+	report, err := recovery.SealCards(ctx, wiring.RecoveryHistory(st), st, *apply, time.Now())
 	if err != nil {
 		return err
 	}
